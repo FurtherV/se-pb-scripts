@@ -1,0 +1,9 @@
+# Local editor state
+.vs/
+.idea/
+*.user
+*.suo
+
+# Local scratch files
+*.tmp
+*.bak
