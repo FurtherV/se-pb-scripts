@@ -1,4 +1,4 @@
-const string Version = "1.1.0";
+const string Version = "1.1.2";
 
 // IMCSender: broadcast or unicast a position, WeaponCore locked target, sender position or stop.
 // unicast accepts a numeric IGC address or a name in CustomData [Aliases].
@@ -32,16 +32,31 @@ void Initialize()
 {
     if (!settings.TryParse(Me.CustomData)) return;
     bool changed = false;
-    if (!settings.ContainsSection(AliasSection))
+    if (!settings.ContainsSection(AliasSection)) settings.AddSection(AliasSection);
+    if (string.IsNullOrEmpty(settings.GetSectionComment(AliasSection)))
     {
-        settings.AddSection(AliasSection);
-        settings.SetSectionComment(AliasSection, "Map names to receiver IGC addresses.");
+        settings.SetSectionComment(AliasSection, "Map each alias to the receiver PB's generated Address. Replace the sample numbers.");
         changed = true;
     }
     if (!settings.ContainsKey(SenderSection, "Offset"))
     {
         settings.Set(SenderSection, "Offset", "0 0 0");
-        settings.SetComment(SenderSection, "Offset", "Grid-relative meters: right, up, backward.");
+        changed = true;
+    }
+    if (string.IsNullOrEmpty(settings.GetComment(SenderSection, "Offset")))
+    {
+        settings.SetComment(SenderSection, "Offset", "Sender-grid meters for me orders: right, up, backward.");
+        changed = true;
+    }
+    if (string.IsNullOrEmpty(settings.EndComment) && !settings.ContainsSection("Fleet.Ships") &&
+        !settings.ContainsKey(AliasSection, "Ship1") && !settings.ContainsKey(AliasSection, "Ship2"))
+    {
+        settings.EndComment = "Example: move these two aliases under [Aliases] and use real receiver addresses.\n" +
+            "Ship1=95044325539821961\nShip2=76288906331760624\n\n" +
+            "Uncomment the fleet and formation below to use multicast Ships me 25 guard.\n" +
+            "[Fleet.Ships]\nMembers=Ship1,Ship2\n\n" +
+            "Unique offsets in meters: right, up, backward for hold and guard. Combat uses approach axes.\n" +
+            "[Formation.Ships]\nShip1=250 150 0\nShip2=-250 150 0";
         changed = true;
     }
     if (changed) Me.CustomData = settings.ToString();
