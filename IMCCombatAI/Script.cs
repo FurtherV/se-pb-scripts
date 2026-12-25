@@ -1,4 +1,4 @@
-const string Version = "1.0.0";
+const string Version = "1.1.0";
 
 // IMCCombatAI
 // stop    Cancel the current order and enable dampeners.
@@ -37,7 +37,7 @@ string callbackStatus = "";
 bool direct, collision, beaconStatus, engage, hasOrder, configured, discardOrders;
 float speed;
 long allowedSender;
-string tag, fault = "", lastHud = "";
+string tag, fault = "", lastHud = "", beaconPrefix = "";
 Vector3D target, approachOffset, waypointTarget;
 double radius, hudAge, waypointRadius;
 bool waypointSet, waypointEngage;
@@ -274,6 +274,7 @@ void Reload()
     tag = settings.Get(Section, "IGCTag").ToString("IMCCombatAI");
     if (string.IsNullOrWhiteSpace(tag)) tag = "IMCCombatAI";
     string beaconName = settings.Get(Section, "BeaconName").ToString("");
+    beaconPrefix = settings.Get(Section, "BeaconPrefix").ToString("");
     settings.Set(Section, "FlightMode", direct ? "Override" : "Remote");
     settings.Set(Section, "SpeedLimit", speed);
     settings.Set(Section, "CollisionAvoidance", collision);
@@ -281,6 +282,7 @@ void Reload()
     settings.Set(Section, "AllowedSender", allowedSender);
     settings.Set(Section, "IGCTag", tag);
     settings.Set(Section, "BeaconName", beaconName);
+    settings.Set(Section, "BeaconPrefix", beaconPrefix);
     settings.Set(Section, "Address", IGC.Me);
     settings.SetComment(Section, "Address", "Read-only. Generated from this programmable block's IGC address.");
     LoadAutoFire();
@@ -881,6 +883,7 @@ void Report(bool force)
         if (mode == Mode.Transit) hud = engage ? "Approaching" : "Positioning";
         else if (mode == Mode.Combat && Local(combat) && combat.SearchEnemyComponent.FoundEnemyId.HasValue)
             hud = firing ? "Firing" : "Engaging";
+        if (beaconPrefix.Length > 0) hud = beaconPrefix + " " + hud;
         if (hud != lastHud)
         {
             beacon.HudText = hud;

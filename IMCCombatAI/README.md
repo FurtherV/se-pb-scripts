@@ -28,6 +28,8 @@ AllowedSender=0
 ; Enable beacon task reporting; blank name selects sole same-grid beacon.
 BeaconStatus=true
 BeaconName=
+; Optional prefix for beacon HUD status, followed by a space.
+BeaconPrefix=
 ; Generated read-only IGC address.
 Address=0
 
