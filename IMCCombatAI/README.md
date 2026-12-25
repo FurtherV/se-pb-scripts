@@ -80,4 +80,4 @@ MinRange=1000
 MaxRange=0
 ```
 
-In vanilla combat, autofire requires a matching hostile weapon target and WeaponCore focus. In `aim auto`, opted-in groups can fire at the confirmed hostile focus as soon as the remote points within 0.25° of the predicted aim direction. No separate gun lock or settling delay is required. Range and readiness still apply to each gun. `aim on` and returning home never trigger autofire. Use `weapons off` to inhibit firing. See [research notes](WeaponCore-VLS-Notes.md).
+In vanilla combat, autofire requires a matching hostile weapon target and WeaponCore focus. In `aim auto`, opted-in groups can fire at the confirmed hostile focus as soon as the remote points within 0.25° of the predicted aim direction. No separate gun lock or settling delay is required. Range and readiness still apply to each gun. `aim on` and returning home never trigger autofire. Use `weapons off` to inhibit firing.
