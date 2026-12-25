@@ -6,6 +6,7 @@ Independent Space Engineers 1 programmable block scripts, maintained together fo
 - [IMCAimbot](IMCAimbot/README.md) — pilot-controlled WeaponCore focus tracking.
 - [IMCCombatAI](IMCCombatAI/README.md) — drone navigation and combat control.
 - [IMCSender](IMCSender/README.md) — drone orders and fleet formations.
+- [IMCTorpedo](IMCTorpedo/README.md) — WeaponCore torpedo guidance and distance actions.
 - [IMCFlightControl](IMCFlightControl/README.md) — cruise, ascent and displacement recovery.
 - [InventoryLCD](InventoryLCD/README.md) — inventory totals on LCDs.
 - [RefineryOrganizer](RefineryOrganizer/README.md) — balanced refinery ore distribution.
