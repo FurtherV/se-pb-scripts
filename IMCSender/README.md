@@ -6,11 +6,13 @@ Sends navigation, combat and weapon orders to [IMCCombatAI](../IMCCombatAI/READM
 
 Use any prefix: `broadcast`, `unicast address`, or `multicast fleet`. Append one of:
 
-- `X Y Z radius hold|combat` — world position and arrival radius in meters.
-- `locked radius hold|combat` — current WeaponCore locked target.
-- `me radius hold|combat` — sender position plus configured offset.
+- `X Y Z radius hold|combat|guard` — world position and arrival radius in meters.
+- `locked radius hold|combat|guard` — current WeaponCore locked target.
+- `me radius hold|combat|guard` — sender position plus configured offset.
 - `stop` — cancel orders.
 - `weapons on|off` — toggle weapons; subsequent combat orders enable them.
+
+Use `guard` to defend the assigned point after arrival. For example, `multicast Merlins me 25 guard` sends each ship to its formation position with a 25 m arrival radius. The location is a snapshot. IMCCombatAI 2.0.0 or later is required for guard orders. Older receivers ignore them.
 
 Use invariant decimal notation. Addresses can be numeric IGC addresses or aliases.
 

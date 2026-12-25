@@ -1,14 +1,14 @@
-const string Version = "1.0.0";
+const string Version = "1.1.0";
 
 // IMCSender: broadcast or unicast a position, WeaponCore locked target, sender position or stop.
 // unicast accepts a numeric IGC address or a name in CustomData [Aliases].
-// broadcast X Y Z radius hold|combat
-// broadcast locked radius hold|combat
-// broadcast me radius hold|combat
-// unicast address X Y Z radius hold|combat
-// unicast address locked radius hold|combat
-// unicast address me radius hold|combat
-// multicast fleet X Y Z|locked|me radius hold|combat
+// broadcast X Y Z radius hold|combat|guard
+// broadcast locked radius hold|combat|guard
+// broadcast me radius hold|combat|guard
+// unicast address X Y Z radius hold|combat|guard
+// unicast address locked radius hold|combat|guard
+// unicast address me radius hold|combat|guard
+// multicast fleet X Y Z|locked|me radius hold|combat|guard
 // broadcast stop | unicast address stop | multicast fleet stop
 // broadcast | unicast address | multicast fleet  weapons on|off
 const string Tag = "IMCCombatAI";
@@ -99,9 +99,9 @@ public void Main(string argument, UpdateType source)
         return;
     }
     string action = args[radiusIndex + 1].ToLowerInvariant();
-    if (action != "hold" && action != "combat")
+    if (action != "hold" && action != "combat" && action != "guard")
     {
-        Echo("Expected hold or combat.");
+        Echo("Expected hold, combat or guard.");
         return;
     }
 
@@ -128,7 +128,8 @@ public void Main(string argument, UpdateType source)
         position = new Vector3D(x, y, z);
     }
     bool combat = action == "combat";
-    if (multicast) SendFleet(args[1], position, radius, combat);
+    if (multicast) SendFleet(args[1], position, radius, combat, action == "guard");
+    else if (action == "guard") Send(unicast, address, new MyTuple<Vector3D, double>(position, radius), "Guard");
     else Send(unicast, address, new MyTuple<Vector3D, double, bool>(position, radius, combat), "Order");
 }
 
@@ -194,7 +195,7 @@ bool ReadFleet(string name, bool requireOffsets, List<FleetMember> members)
     return true;
 }
 
-void SendFleet(string name, Vector3D position, double radius, bool combat)
+void SendFleet(string name, Vector3D position, double radius, bool combat, bool guard)
 {
     var members = new List<FleetMember>();
     if (!ReadFleet(name, true, members)) return;
@@ -223,7 +224,8 @@ void SendFleet(string name, Vector3D position, double radius, bool combat)
         else
         {
             Vector3D destination = position + Vector3D.TransformNormal(member.Offset, grid);
-            success = IGC.SendUnicastMessage(member.Address, Tag,
+            success = guard ? IGC.SendUnicastMessage(member.Address, Tag, new MyTuple<Vector3D, double>(destination, radius))
+                : IGC.SendUnicastMessage(member.Address, Tag,
                 new MyTuple<Vector3D, double, bool>(destination, radius, false));
         }
         if (success) sent++;
@@ -334,5 +336,5 @@ bool Number(string value, out double number)
 
 void Usage()
 {
-    Echo("broadcast X Y Z|locked|me radius hold|combat\nunicast address X Y Z|locked|me radius hold|combat\nmulticast fleet X Y Z|locked|me radius hold|combat\nbroadcast stop\nunicast address stop\nmulticast fleet stop\nAll addressing modes also accept weapons on|off");
+    Echo("broadcast X Y Z|locked|me radius hold|combat|guard\nunicast address X Y Z|locked|me radius hold|combat|guard\nmulticast fleet X Y Z|locked|me radius hold|combat|guard\nbroadcast stop\nunicast address stop\nmulticast fleet stop\nAll addressing modes also accept weapons on|off");
 }

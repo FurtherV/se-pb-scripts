@@ -1,12 +1,10 @@
-const string Version = "1.6.0";
+const string Version = "2.0.0";
 
 // IMCCombatAI
-// aim sethome|clearhome  Save or remove the idle heading for aim auto.
-// aim auto  Select and track hostile grids and resume on startup or reload until stopped or ordered to navigate.
-// aim on|off  Track WeaponCore focus independently of navigation.
+// guard  Defend current position and forward heading.
 // stop    Cancel the current order and enable dampeners.
 // IGC     Send the string "stop" on the configured tag to stop remotely.
-// reload  Cancel the task, refresh blocks and settings, and clear same-grid gyro overrides.
+// reload  Refresh settings and blocks, reset gyros and resume saved guard orders.
 // status  Report the current task.
 // weapons on|off  Enable or disable all local weapons (also via IGC).
 
@@ -15,7 +13,7 @@ const string Callback = "igc";
 const string AutoFirePrefix = "IMCCombatAI.AutoFire.";
 const string CallbackSection = "IMCCombatAI.Callbacks";
 const int MessageBudget = 32;
-enum Mode { Idle, Transit, Braking, Holding, Combat, Fault, Aim }
+enum Mode { Idle, Transit, Braking, Holding, Combat, Fault, Guard, Return }
 
 readonly MyIni settings = new MyIni();
 readonly List<IMyRemoteControl> remotes = new List<IMyRemoteControl>();
@@ -34,7 +32,7 @@ IMyBeacon beacon;
 IMyBroadcastListener listener;
 Mode mode;
 bool modeEntered, initialized;
-readonly string[] callbackNames = { "Idle", "Transit", "Braking", "Holding", "Combat", "Fault", "Aim", "CommandChanged" };
+readonly string[] callbackNames = { "Idle", "Transit", "Braking", "Holding", "Combat", "Fault", "Guard", "Return", "CommandChanged" };
 readonly Dictionary<string, IMyTimerBlock> callbackTimers = new Dictionary<string, IMyTimerBlock>();
 string callbackStatus = "";
 bool direct, collision, beaconStatus, engage, hasOrder, configured, discardOrders;
@@ -108,39 +106,23 @@ public void Main(string argument, UpdateType source)
     {
         switch (argument.Trim().ToLowerInvariant())
         {
-            case "aim sethome":
-            case "aim clearhome":
+            case "guard":
                 localCommand = true;
-                SaveAimHome(argument.Trim().Equals("aim sethome", StringComparison.OrdinalIgnoreCase));
-                break;
-            case "aim auto":
-            case "aim on":
-                localCommand = true;
-                if (!configured) break;
-                bool automatic = argument.Trim().Equals("aim auto", StringComparison.OrdinalIgnoreCase);
-                ResetSelection();
-                SetAimStartup(automatic);
-                if (!automatic && firing) CancelAutoFire();
-                if (mode != Mode.Aim)
-                {
-                    bool cancelled = hasOrder;
-                    if (cancelled) Release();
-                    hasOrder = false;
-                    SetAI(false);
-                    if (Local(remote)) remote.SetAutoPilotEnabled(false);
-                    EnterMode(Mode.Aim);
-                    if (cancelled) TriggerCallback("CommandChanged");
-                }
+                if (!configured || !Ready(remote)) { Echo("Need working remote"); break; }
+                Release();
+                target = remote.GetPosition();
+                radius = 1;
+                approachOffset = Vector3D.Zero;
+                engage = false;
+                hasOrder = true;
+                aimHome = remote.WorldMatrix.Forward;
+                SaveGuard(true);
+                EnterMode(Mode.Guard);
+                TriggerCallback("CommandChanged");
                 break;
             case "aim off":
-                localCommand = true;
-                SetAimStartup(false);
-                if (mode == Mode.Aim)
-                {
-                    ReleaseAim();
-                    EnterMode(Mode.Idle);
-                }
-                break;
+                if (!guarding) break;
+                goto case "stop";
             case "stop":
                 localCommand = true;
                 Stop();
@@ -160,7 +142,7 @@ public void Main(string argument, UpdateType source)
         }
     }
 
-    bool received = false;
+    bool received = false, nextGuard = false;
     Vector3D nextTarget = target;
     Vector3D nextApproach = approachOffset;
     double nextRadius = radius;
@@ -193,7 +175,15 @@ public void Main(string argument, UpdateType source)
         Vector3D orderTarget, orderApproach = Vector3D.Zero;
         double orderRadius;
         bool orderEngage;
-        if (message.Data is MyTuple<Vector3D, double, bool, Vector3D>)
+        bool guardOrder = message.Data is MyTuple<Vector3D, double>;
+        if (guardOrder)
+        {
+            var guard = (MyTuple<Vector3D, double>)message.Data;
+            orderTarget = guard.Item1;
+            orderRadius = guard.Item2;
+            orderEngage = false;
+        }
+        else if (message.Data is MyTuple<Vector3D, double, bool, Vector3D>)
         {
             var order = (MyTuple<Vector3D, double, bool, Vector3D>)message.Data;
             orderTarget = order.Item1;
@@ -213,6 +203,7 @@ public void Main(string argument, UpdateType source)
         else continue;
         if (!Finite(orderTarget.X) || !Finite(orderTarget.Y) || !Finite(orderTarget.Z) ||
             !Finite(orderRadius) || orderRadius <= 0) continue;
+        nextGuard = guardOrder;
         nextTarget = orderTarget;
         nextRadius = orderRadius;
         nextEngage = orderEngage;
@@ -225,14 +216,19 @@ public void Main(string argument, UpdateType source)
 
     if (received)
     {
-        SetAimStartup(false);
-        bool changed = !hasOrder || target != nextTarget || radius != nextRadius ||
+        bool changed = guarding != nextGuard || !hasOrder || target != nextTarget || radius != nextRadius ||
             engage != nextEngage || approachOffset != nextApproach;
         target = nextTarget;
         approachOffset = nextApproach;
         radius = nextRadius;
         engage = nextEngage;
         hasOrder = true;
+        if (guarding || nextGuard)
+        {
+            Release();
+            aimHome = Vector3D.Zero;
+            SaveGuard(nextGuard);
+        }
         AcceptOrder();
         if (changed && hasOrder) TriggerCallback("CommandChanged");
     }
@@ -243,10 +239,10 @@ public void Main(string argument, UpdateType source)
     if (weaponRetry && (source & UpdateType.Update100) != 0) LoadWeapons();
     if (mode == Mode.Combat && weaponsEnabled != false) UpdateAutoFire(new MyDetectedEntityInfo());
 
-    if (mode == Mode.Aim) UpdateAim((source & UpdateType.Update10) != 0);
-    Runtime.UpdateFrequency = mode == Mode.Aim
+    if (mode == Mode.Guard || mode == Mode.Return) Guard((source & UpdateType.Update10) != 0);
+    Runtime.UpdateFrequency = mode == Mode.Guard
         ? UpdateFrequency.Update10 | (aimId != 0 || returningHome ? UpdateFrequency.Update1 : UpdateFrequency.None)
-        : mode == Mode.Transit || mode == Mode.Braking
+        : mode == Mode.Return ? UpdateFrequency.Update1 : mode == Mode.Transit || mode == Mode.Braking
         ? UpdateFrequency.Update10 : mode == Mode.Combat
             ? (firing ? UpdateFrequency.Update10 : UpdateFrequency.Update100) : UpdateFrequency.None;
     if (autoFireRetry || weaponRetry) Runtime.UpdateFrequency |= UpdateFrequency.Update100;
@@ -256,83 +252,76 @@ public void Main(string argument, UpdateType source)
     Report(firstRun || localCommand || previous != mode || previousEngage != engage);
 }
 
-Vector3D ParseAimHome(string value)
-{
-    if (value.Length == 0) return Vector3D.Zero;
-    string[] parts = value.Split(' ');
-    if (parts.Length == 2)
-    {
-        double azimuth, elevation;
-        var culture = System.Globalization.CultureInfo.InvariantCulture;
-        var style = System.Globalization.NumberStyles.Float;
-        if (!double.TryParse(parts[0], style, culture, out azimuth) ||
-            !double.TryParse(parts[1], style, culture, out elevation) ||
-            !Finite(azimuth) || !Finite(elevation) || Math.Abs(azimuth) > 180 || Math.Abs(elevation) > 90)
-            return Vector3D.Zero;
-        azimuth *= Math.PI / 180;
-        elevation *= Math.PI / 180;
-        double horizontal = Math.Cos(elevation);
-        return new Vector3D(horizontal * Math.Sin(azimuth), Math.Sin(elevation), -horizontal * Math.Cos(azimuth));
-    }
+bool guarding;
+double returnDistance;
 
-    // Existing installations stored a world-space forward vector.
-    Vector3D forward;
-    if (!Vector3D.TryParse(value, out forward) || !Finite(forward.LengthSquared()) ||
-        forward.LengthSquared() < 1e-8) return Vector3D.Zero;
-    return Vector3D.Normalize(forward);
+string EncodeVector(Vector3D v)
+{
+    return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:R} {1:R} {2:R}", v.X, v.Y, v.Z);
 }
 
-void SaveAimHome(bool save)
+void SaveGuard(bool enabled)
 {
-    if (save && (!configured || !Ready(remote)))
-    {
-        Echo("Need a working remote to save aim home");
-        return;
-    }
-    var current = new MyIni();
+    guarding = enabled;
+    var ini = new MyIni();
     MyIniParseResult result;
-    if (!current.TryParse(Me.CustomData, out result))
+    if (!ini.TryParse(Me.CustomData, out result))
     {
-        Echo("Invalid CustomData: could not save AimHome");
+        Echo("Invalid CustomData: guard state unsaved");
         return;
     }
-    Vector3D heading = save ? remote.WorldMatrix.Forward : Vector3D.Zero;
-    string value = save ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
-        "{0:0.###} {1:0.###}", Math.Atan2(heading.X, -heading.Z) * 180 / Math.PI,
-        Math.Asin(Math.Max(-1, Math.Min(1, heading.Y))) * 180 / Math.PI) : "";
-    current.Set(Section, "AimHome", value);
-    Me.CustomData = current.ToString();
-    if (returningHome) ReleaseAim();
-    aimHome = ParseAimHome(value);
-    Echo(save ? "Aim home saved" : "Aim home cleared");
+    ini.Set(Section, "GuardActive", enabled);
+    ini.Set(Section, "GuardPosition", enabled ? EncodeVector(target) : "");
+    ini.Set(Section, "GuardRadius", enabled ? radius : 1);
+    ini.Set(Section, "GuardForward", enabled && aimHome != Vector3D.Zero ? EncodeVector(aimHome) : "");
+    Me.CustomData = ini.ToString();
 }
 
-void SetAimStartup(bool enabled)
+void Guard(bool scan)
 {
-    // Preserve edits made since the last reload without applying other settings.
-    string data = Me.CustomData;
-    if (data == savedConfig && aimOnStartup == enabled) return;
-    var current = new MyIni();
-    MyIniParseResult result;
-    if (!current.TryParse(data, out result))
+    if (!Ready(remote) || remote.IsAutoPilotEnabled) { Fail("Guard needs remote with autopilot off"); return; }
+    Vector3D delta = target - remote.GetPosition();
+    double distance = delta.Length();
+    double limit = Math.Max(radius, returnDistance);
+    if (mode == Mode.Guard)
     {
-        if (!enabled) aimOnStartup = false;
-        Echo("Invalid CustomData: could not save AimOnStartup");
+        if (distance <= limit) { UpdateAim(scan); return; }
+        Release();
+        EnterMode(Mode.Return);
+    }
+    if (distance <= limit * .5)
+    {
+        foreach (var thrust in thrusters)
+            if (Local(thrust) && thrust.ThrustOverridePercentage > 0) thrust.ThrustOverridePercentage = 0;
+        remote.DampenersOverride = true;
+        if (remote.GetShipSpeed() <= .5) EnterMode(Mode.Guard);
         return;
     }
-    if (current.Get(Section, "AimOnStartup").ToBoolean(false) != enabled)
+    double mass = remote.CalculateShipMass().PhysicalMass;
+    if (!Finite(mass) || mass <= 0) { Fail("Invalid guard mass"); return; }
+    MatrixD inverse = MatrixD.Transpose(remote.WorldMatrix);
+    Vector3D gravity = remote.GetNaturalGravity();
+    double brake = double.MaxValue;
+    for (int i = 0; i < axes.Length; i++)
     {
-        current.Set(Section, "AimOnStartup", enabled);
-        data = current.ToString();
-        Me.CustomData = data;
+        capacity[i] = 0;
+        foreach (var thrust in axes[i])
+            if (Ready(thrust)) capacity[i] += thrust.MaxEffectiveThrust;
+        brake = Math.Min(brake, capacity[i] / mass - gravity.Length());
     }
-    savedConfig = data;
-    aimOnStartup = enabled;
+    if (brake <= 0) { Fail("Guard needs six-way thrust"); return; }
+    double desired = Math.Min(speed, Math.Sqrt(brake * (distance - limit * .45)));
+    Vector3D acceleration = (delta * (desired / distance) - remote.GetShipVelocities().LinearVelocity) * 1.5 - gravity;
+    Vector3D force = Vector3D.TransformNormal(acceleration * mass, inverse);
+    remote.DampenersOverride = false;
+    ApplyAxis(0, force.X);
+    ApplyAxis(2, force.Y);
+    ApplyAxis(4, force.Z);
 }
 
 void Stop()
 {
-    SetAimStartup(false);
+    if (guarding) SaveGuard(false);
     // Discard queued navigation orders so they cannot immediately restart flight.
     bool changed = hasOrder;
     discardOrders = true;
@@ -385,12 +374,25 @@ void Reload()
         Fail("Invalid FlightMode");
         return;
     }
-    aimOnStartup = settings.Get(Section, "AimOnStartup").ToBoolean(false);
-    settings.Set(Section, "AimOnStartup", aimOnStartup);
-    string heading = settings.Get(Section, "AimHome").ToString("").Trim();
-    settings.Set(Section, "AimHome", heading);
-    aimHome = ParseAimHome(heading);
-    if (heading.Length > 0 && aimHome == Vector3D.Zero) Echo("Invalid AimHome: fallback disabled");
+    returnDistance = settings.Get(Section, "GuardReturnDistance").ToDouble(100);
+    if (!Finite(returnDistance) || returnDistance <= 0) { Fail("Invalid GuardReturnDistance"); return; }
+    settings.Set(Section, "GuardReturnDistance", returnDistance);
+    guarding = settings.Get(Section, "GuardActive").ToBoolean(false);
+    aimHome = Vector3D.Zero;
+    if (guarding)
+    {
+        radius = settings.Get(Section, "GuardRadius").ToDouble(1);
+        string heading = settings.Get(Section, "GuardForward").ToString("");
+        if (!Vector3D.TryParse(settings.Get(Section, "GuardPosition").ToString(""), out target) ||
+            !Finite(target.LengthSquared()) || !Finite(radius) || radius <= 0 ||
+            (heading.Length > 0 && (!Vector3D.TryParse(heading, out aimHome) ||
+             !Finite(aimHome.LengthSquared()) || aimHome.LengthSquared() < .01)))
+        { Fail("Invalid guard anchor"); return; }
+        if (heading.Length > 0) aimHome.Normalize();
+        engage = false;
+        approachOffset = Vector3D.Zero;
+        hasOrder = true;
+    }
     projectileSpeed = settings.Get(Section, "ProjectileSpeed").ToDouble(0);
     if (!Finite(projectileSpeed) || projectileSpeed < 0)
     {
@@ -423,8 +425,7 @@ void Reload()
     settings.SetComment(Section, "Address", "Read-only. Generated from this programmable block's IGC address.");
     LoadAutoFire();
     LoadWeapons();
-    savedConfig = settings.ToString();
-    Me.CustomData = savedConfig;
+    Me.CustomData = settings.ToString();
     if (listener != null && listener.Tag != tag) IGC.DisableBroadcastListener(listener);
     listener = IGC.RegisterBroadcastListener(tag);
     listener.SetMessageCallback(Callback);
@@ -459,7 +460,7 @@ void Reload()
     }
     Release();
     configured = true;
-    EnterMode(aimOnStartup ? Mode.Aim : Mode.Idle);
+    EnterMode(!guarding ? Mode.Idle : aimHome == Vector3D.Zero ? Mode.Transit : Mode.Guard);
 }
 
 void LoadCallbacks()
@@ -489,10 +490,10 @@ void LoadCallbacks()
 void EnterMode(Mode next)
 {
     if (modeEntered && mode == next) return;
-    if (mode == Mode.Aim || next == Mode.Aim) ResetSelection();
+    if (mode == Mode.Guard || next == Mode.Guard) ResetSelection();
     mode = next;
     modeEntered = true;
-    TriggerCallback(next.ToString());
+    TriggerCallback(next == Mode.Guard ? "Guard" : next.ToString());
 }
 
 void TriggerCallback(string key)
@@ -714,7 +715,7 @@ bool ValidFireTarget(AutoFireGroup group, AutoFireWeapon weapon, MyDetectedEntit
     foreach (int part in weapon.Parts)
     {
         // Fixed guns can fire at grid focus without acquiring an independent target.
-        var actual = mode == Mode.Aim ? focus : wcTarget(weapon.Block, part);
+        var actual = mode == Mode.Guard ? focus : wcTarget(weapon.Block, part);
         if (mode == Mode.Combat && (actual.IsEmpty() || actual.EntityId != focus.EntityId ||
             actual.Relationship != MyRelationsBetweenPlayerAndBlock.Enemies)) return false;
         double distance = Vector3D.Distance(weapon.Block.GetPosition(), actual.Position);
@@ -730,7 +731,7 @@ void UpdateAutoFire(MyDetectedEntityInfo focus)
     if (autoFireGroups.Count == 0) return;
     try
     {
-        bool aiming = mode == Mode.Aim;
+        bool aiming = mode == Mode.Guard;
         long enemy = 0;
         if (!aiming)
         {
@@ -863,8 +864,7 @@ void AcceptOrder()
         EnterMode(Mode.Fault);
         return;
     }
-    if (mode == Mode.Aim) ReleaseAim();
-    if (!Ready(remote) || !Local(flight) || !Local(combat))
+    if (!Ready(remote) || (!guarding && (!Local(flight) || !Local(combat))))
     {
         Fail("Control blocks unavailable");
         return;
@@ -876,7 +876,7 @@ void AcceptOrder()
         {
             if (mode != Mode.Combat) EnterCombat();
         }
-        else if (mode != Mode.Holding || remote.GetShipSpeed() > 0.5)
+        else if (guarding || mode != Mode.Holding || remote.GetShipSpeed() > 0.5)
             BeginBraking();
         return;
     }
@@ -917,7 +917,13 @@ void Navigate()
     {
         if (remote.GetShipSpeed() <= 0.5)
         {
-            if (distance <= radius) EnterMode(Mode.Holding);
+            if (distance <= radius && guarding)
+            {
+                aimHome = remote.WorldMatrix.Forward;
+                SaveGuard(true);
+                EnterMode(Mode.Guard);
+            }
+            else if (distance <= radius) EnterMode(Mode.Holding);
             else EnterMode(Mode.Transit);
         }
         return;
@@ -967,8 +973,7 @@ void RemoteFlight(Vector3D direction)
 // Standalone focus tracking. Only claim free gyros and remember each claim.
 readonly List<IMyShipController> controllers = new List<IMyShipController>();
 readonly HashSet<IMyGyro> aimedGyros = new HashSet<IMyGyro>();
-bool aimOnStartup;
-string savedConfig;
+
 long aimId;
 Vector3D aimHome;
 bool returningHome;
@@ -1132,7 +1137,7 @@ void UpdateAim(bool scan)
         if (wcFocus != null)
         {
             focus = wcFocus(Me.CubeGrid.EntityId, 0);
-            if (aimOnStartup) focus = AutoFocus(focus, scan);
+            focus = AutoFocus(focus, scan);
         }
     }
     catch
@@ -1148,7 +1153,7 @@ void UpdateAim(bool scan)
     if (nextId != aimId || home != returningHome) ReleaseAim();
     if (home)
     {
-        if (!aimOnStartup || confirmedId != 0 || aimHome == Vector3D.Zero) return;
+        if (confirmedId != 0 || aimHome == Vector3D.Zero) return;
         offset = aimHome;
     }
     else if (projectileSpeed > 0)
@@ -1215,7 +1220,7 @@ void UpdateAim(bool scan)
     }
 
     // Use the remote's angular error to the same lead solution used for steering.
-    if (aimOnStartup && !home && nextId == confirmedId && nextId > 0 && weaponsEnabled != false && angle <= .25 * Math.PI / 180)
+    if (!home && nextId == confirmedId && nextId > 0 && weaponsEnabled != false && angle <= .25 * Math.PI / 180)
         UpdateAutoFire(focus);
     else if (firing) CancelAutoFire();
 }
@@ -1306,8 +1311,9 @@ void ApplyAxis(int axis, double force)
 void Report(bool force)
 {
     string text = mode.ToString();
-    if (mode == Mode.Aim)
-        text = (aimOnStartup ? "Aim auto" : "Aim") + (returningHome ? " returning home" : aimId == 0 ? " waiting for focus" : " tracking " + aimId);
+    if (mode == Mode.Return) text = "Returning to guard position";
+    else if (mode == Mode.Guard)
+        text = "Guard" + (returningHome ? " returning home" : aimId == 0 ? " waiting for focus" : " tracking " + aimId);
     else if (mode == Mode.Transit && Local(remote))
         text = (engage ? "Approaching target" : "Positioning") + " (" +
             (Vector3D.Distance(remote.GetPosition(), target) / 1000).ToString("0.0") + " km)";
