@@ -1,8 +1,10 @@
-const string Version = "1.0.0";
+const string Version = "1.2.0";
 
 // IMCFlightControl commands
 // cruise [forward|backward|up|down|left|right]  Cruise in cockpit-relative direction (default forward).
 // disarm       End cruise and turn dampeners on.
+// coast        Fly forward while maintaining minimum terrain clearance.
+// tunnel       Hold attitude and advance at 5 m/s.
 // ascend       Climb away from gravity at the configured override.
 // stop         Clear overrides, enable thrusters, and turn dampeners on.
 // reload       Apply CustomData changes and rediscover blocks while idle.
@@ -12,11 +14,19 @@ const string StateBegin = "[IMCFlightControl.State]";
 const string StateEnd = "[/IMCFlightControl.State]";
 const string Settings = "IMCFlightControl";
 const double GravityLimit = 0.0001;
+readonly List<IMyGyro> gyros = new List<IMyGyro>();
+MatrixD tunnelAttitude;
+Vector3D tunnelIntegral;
+bool tunnelLocked;
+bool tunnelGyros;
 readonly List<IMyThrust> thrusters = new List<IMyThrust>();
 readonly List<IMyThrust> ascentDisabled = new List<IMyThrust>();
 readonly List<IMyShipController> controllers = new List<IMyShipController>();
 readonly MyIni customData = new MyIni();
 readonly double[] capacity = new double[6];
+readonly double[] coastProjection = new double[6];
+readonly double[] coastOverride = new double[6];
+double coastElevation;
 readonly double[] electricCapacity = new double[6];
 readonly Dictionary<string, string> fuelBySubtype = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 float cruiseOverride = .15f;
@@ -238,7 +248,7 @@ void Command(string command)
         }
         command = "cruise";
     }
-    if ((command != "cruise" && command != "ascend") || mode != "Idle")
+    if ((command != "cruise" && command != "ascend" && command != "tunnel" && command != "coast") || mode != "Idle")
     {
         status = "Command unavailable";
         return;
@@ -269,7 +279,39 @@ void Command(string command)
         cruiseHydrogen = false;
         cruiseSampleAge = 0;
     }
-    mode = command == "cruise" ? "Cruise" : "Ascent";
+    if (command == "coast")
+    {
+        if (!nearPlanet || cockpit.GetNaturalGravity().LengthSquared() <= GravityLimit * GravityLimit)
+        {
+            status = "Coast requires surface elevation and natural gravity";
+            return;
+        }
+        coastElevation = elevation;
+    }
+    if (command == "tunnel")
+    {
+        GridTerminalSystem.GetBlocksOfType(gyros, Local);
+        bool working = false;
+        foreach (var gyro in gyros)
+        {
+            if (gyro.GyroOverride)
+            {
+                status = "Clear existing gyro overrides before starting tunnel";
+                return;
+            }
+            working |= gyro.IsWorking;
+        }
+        if (!working)
+        {
+            status = "Need working gyros";
+            return;
+        }
+        tunnelAttitude = cockpit.WorldMatrix;
+        tunnelIntegral = Vector3D.Zero;
+        tunnelLocked = false;
+        tunnelGyros = true;
+    }
+    mode = command == "coast" ? "Coast" : command == "tunnel" ? "Tunnel" : command == "cruise" ? "Cruise" : "Ascent";
     needsBrake = true;
     acquiredPlanet = nearPlanet;
     zeroGravity = 0;
@@ -280,6 +322,13 @@ void Command(string command)
 void BeginBrake(string reason, bool dampen, bool enableThrusters = true)
 {
     RestoreAscentThrusters();
+    if (tunnelGyros)
+    {
+        if (mode != "Tunnel") GridTerminalSystem.GetBlocksOfType(gyros, Local);
+        foreach (var gyro in gyros)
+            if (Local(gyro) && gyro.GyroOverride) gyro.GyroOverride = false;
+        tunnelGyros = false;
+    }
     mode = "Idle";
     acquiredPlanet = false;
     activeAxis = -1;
@@ -308,6 +357,16 @@ void MonitorFlight(double elapsed)
         BeginBrake("Pilot lost", true);
         return;
     }
+    if (mode == "Coast")
+    {
+        FlyCoast(elapsed);
+        return;
+    }
+    if (mode == "Tunnel")
+    {
+        FlyTunnel(elapsed);
+        return;
+    }
     if (mode == "Ascent")
     {
         FlyAscent(elapsed);
@@ -329,6 +388,167 @@ void MonitorFlight(double elapsed)
         return;
     }
     if (mode == "Cruise") FlyCruise(elapsed);
+}
+
+void FlyCoast(double elapsed)
+{
+    double elevation;
+    Vector3D gravity = cockpit.GetNaturalGravity();
+    double magnitude = gravity.Length();
+    if (magnitude <= GravityLimit || !cockpit.TryGetPlanetElevation(MyPlanetElevation.Surface, out elevation))
+    {
+        BeginBrake("Coast terrain unavailable", true);
+        return;
+    }
+
+    Vector3D outward = -gravity / magnitude;
+    double mass = cockpit.CalculateShipMass().PhysicalMass;
+    Vector3D velocity = cockpit.GetShipVelocities().LinearVelocity;
+    double radialSpeed = Vector3D.Dot(velocity, outward);
+    // Include rising terrain in the estimated closing speed.
+    double surfaceSpeed = elapsed > 0 && elapsed <= 0.5
+        ? (elevation - coastElevation) / elapsed : radialSpeed;
+    coastElevation = elevation;
+    double closingSpeed = Math.Max(0, -Math.Min(radialSpeed, surfaceSpeed));
+
+    Array.Clear(capacity, 0, capacity.Length);
+    foreach (var thrust in thrusters)
+    {
+        if (Usable(thrust))
+            capacity[(int)thrust.Orientation.Forward] += thrust.MaxEffectiveThrust;
+    }
+
+    MatrixD gridWorld = Me.CubeGrid.WorldMatrix;
+    double outwardCapacity = 0;
+    for (int axis = 0; axis < capacity.Length; axis++)
+    {
+        Vector3D direction = Vector3D.TransformNormal(
+            Base6Directions.GetVector(Base6Directions.GetOppositeDirection((Base6Directions.Direction)axis)), gridWorld);
+        coastProjection[axis] = Vector3D.Dot(direction, outward);
+        outwardCapacity += capacity[axis] * Math.Max(0, coastProjection[axis]);
+        coastOverride[axis] = 0;
+    }
+
+    int forwardAxis = (int)Base6Directions.GetOppositeDirection(cockpit.Orientation.Forward);
+    double liftAcceleration = mass > 0 ? outwardCapacity / mass - magnitude : 0;
+    if (liftAcceleration <= 0 || capacity[forwardAxis] <= 0)
+    {
+        BeginBrake("Coast insufficient lift or forward thrust", true);
+        return;
+    }
+
+    // Reserve room to arrest downward motion before the minimum elevation.
+    double margin = 100 + velocity.Length() * 2;
+    double stoppingDistance = closingSpeed * closingSpeed / (2 * liftAcceleration);
+    bool recovering = elevation - displacement <= margin + stoppingDistance;
+    double targetSpeed = recovering
+        ? Math.Min(20, Math.Max(0, (displacement + margin - elevation) * 0.2))
+        : -Math.Sqrt(2 * liftAcceleration * Math.Max(0, elevation - displacement - margin)) * 0.5;
+    double radialAcceleration = Math.Max(0, Math.Min(liftAcceleration,
+        (targetSpeed - Math.Min(radialSpeed, surfaceSpeed)) * 0.8));
+    double requiredLift = mass * (magnitude + radialAcceleration);
+
+    // Prioritize lift over propulsion. In recovery, suspend forward thrust
+    // unless it contributes to climbing away from the surface.
+    double forwardFraction = recovering && coastProjection[forwardAxis] <= 0 ? 0 : cruiseOverride;
+    if (coastProjection[forwardAxis] < 0)
+    {
+        double inwardForce = -coastProjection[forwardAxis] * capacity[forwardAxis];
+        forwardFraction = Math.Min(forwardFraction, Math.Max(0, outwardCapacity - requiredLift) / inwardForce);
+    }
+    coastOverride[forwardAxis] = forwardFraction;
+    double forwardLift = capacity[forwardAxis] * coastProjection[forwardAxis] * forwardFraction;
+    double remainingCapacity = outwardCapacity - Math.Max(0, forwardLift);
+    double liftFraction = remainingCapacity > 0
+        ? Math.Min(1, Math.Max(0, requiredLift - forwardLift) / remainingCapacity) : 0;
+    for (int axis = 0; axis < capacity.Length; axis++)
+    {
+        if (coastProjection[axis] > 0)
+            coastOverride[axis] += (1 - coastOverride[axis]) * liftFraction;
+    }
+
+    if (cockpit.DampenersOverride) cockpit.DampenersOverride = false;
+    foreach (var thrust in thrusters)
+    {
+        if (!Local(thrust)) continue;
+        float desired = Usable(thrust) ? (float)coastOverride[(int)thrust.Orientation.Forward] : 0;
+        if (Math.Abs(thrust.ThrustOverridePercentage - desired) > 0.0001)
+            thrust.ThrustOverridePercentage = desired;
+    }
+    status = (recovering ? "Recovering clearance" : "Coasting") + " | " +
+        elevation.ToString("0") + " m / " + displacement.ToString("0") + " m minimum";
+}
+
+void FlyTunnel(double elapsed)
+{
+    MatrixD world = cockpit.WorldMatrix;
+    var velocities = cockpit.GetShipVelocities();
+    Vector3D error = (Vector3D.Cross(world.Forward, tunnelAttitude.Forward) +
+        Vector3D.Cross(world.Up, tunnelAttitude.Up) +
+        Vector3D.Cross(world.Right, tunnelAttitude.Right)) * 0.5;
+    Vector3D rotation = error * 3 - velocities.AngularVelocity * 0.5;
+    bool working = false;
+    foreach (var gyro in gyros)
+    {
+        if (!Local(gyro) || !gyro.IsWorking) continue;
+        Vector3D local = Vector3D.TransformNormal(rotation, MatrixD.Transpose(gyro.WorldMatrix));
+        gyro.Pitch = (float)-local.X;
+        gyro.Yaw = (float)-local.Y;
+        gyro.Roll = (float)-local.Z;
+        gyro.GyroOverride = true;
+        working = true;
+    }
+    if (!working)
+    {
+        BeginBrake("Tunnel gyros lost", true);
+        return;
+    }
+
+    // Wait for attitude and rotation to settle before advancing.
+    double alignment = Math.Min(Vector3D.Dot(world.Forward, tunnelAttitude.Forward),
+        Vector3D.Dot(world.Up, tunnelAttitude.Up));
+    tunnelLocked = alignment > (tunnelLocked ? 0.995 : 0.9998) &&
+        velocities.AngularVelocity.LengthSquared() < (tunnelLocked ? 0.04 : 0.0025);
+    if (!tunnelLocked) tunnelIntegral = Vector3D.Zero;
+    Vector3D target = tunnelLocked ? tunnelAttitude.Forward * 5 : Vector3D.Zero;
+    Vector3D velocityError = target - velocities.LinearVelocity;
+    double dt = Math.Max(0, Math.Min(elapsed, 0.25));
+    tunnelIntegral += velocityError * dt * 0.15;
+    double integralLength = tunnelIntegral.Length();
+    if (integralLength > 1) tunnelIntegral /= integralLength;
+    Vector3D acceleration = velocityError * 0.8 + tunnelIntegral;
+    double accelerationLength = acceleration.Length();
+    if (accelerationLength > 1) acceleration /= accelerationLength;
+    double mass = cockpit.CalculateShipMass().PhysicalMass;
+    Vector3D force = (acceleration - cockpit.GetNaturalGravity()) * mass;
+
+    Array.Clear(capacity, 0, capacity.Length);
+    foreach (var thrust in thrusters)
+    {
+        if (!Usable(thrust)) continue;
+        capacity[(int)thrust.Orientation.Forward] += thrust.MaxEffectiveThrust;
+    }
+    int forwardAxis = (int)Base6Directions.GetOppositeDirection(cockpit.Orientation.Forward);
+    int reverseAxis = (int)Base6Directions.GetOppositeDirection((Base6Directions.Direction)forwardAxis);
+    if (mass <= 0 || capacity[forwardAxis] <= 0 || capacity[reverseAxis] <= 0)
+    {
+        BeginBrake("Tunnel needs forward and braking thrust", true);
+        return;
+    }
+
+    if (cockpit.DampenersOverride) cockpit.DampenersOverride = false;
+    foreach (var thrust in thrusters)
+    {
+        if (!Local(thrust)) continue;
+        int axis = (int)thrust.Orientation.Forward;
+        float desired = Usable(thrust) && capacity[axis] > 0
+            ? (float)MathHelper.Clamp(Vector3D.Dot(force, thrust.WorldMatrix.Backward) / capacity[axis], 0, 1)
+            : 0;
+        if (Math.Abs(thrust.ThrustOverridePercentage - desired) > 0.0001)
+            thrust.ThrustOverridePercentage = desired;
+    }
+    status = (tunnelLocked ? "Advancing" : "Stabilizing") + " | " +
+        Vector3D.Dot(velocities.LinearVelocity, tunnelAttitude.Forward).ToString("0.0") + " / 5 m/s";
 }
 
 void FlyCruise(double elapsed)
@@ -542,6 +762,7 @@ void ReadState()
         double.TryParse(fields[3], style, culture, out checkpoint.Z) &&
         !double.IsNaN(checkpoint.LengthSquared()) && !double.IsInfinity(checkpoint.LengthSquared());
     needsBrake = fields[4] == "1";
+    tunnelGyros = needsBrake && fields[5] == "tunnel";
 }
 
 void WriteState()
@@ -555,6 +776,6 @@ void WriteState()
     string point = hasCheckpoint
         ? checkpoint.X.ToString("F1", culture) + "|" + checkpoint.Y.ToString("F1", culture) + "|" + checkpoint.Z.ToString("F1", culture)
         : "|||";
-    customData.Set(StateSection, "Checkpoint", "1|" + point + "|" + (needsBrake ? "1" : "0") + "|");
+    customData.Set(StateSection, "Checkpoint", "1|" + point + "|" + (needsBrake ? "1" : "0") + "|" + (tunnelGyros ? "tunnel" : ""));
     SaveCustomData();
 }
