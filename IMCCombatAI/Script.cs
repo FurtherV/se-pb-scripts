@@ -1,4 +1,4 @@
-const string Version = "2.0.0";
+const string Version = "2.0.2";
 
 // IMCCombatAI
 // guard  Defend current position and forward heading.
@@ -366,8 +366,26 @@ void Reload()
         Fail("Invalid CustomData");
         return;
     }
+    // Seed keys in display order. Preserve existing values and pilot comments.
+    DefaultKey(Section, "FlightMode", "Override", "Override uses thrust and gyros in space without obstacle avoidance. Remote uses vanilla autopilot.");
+    DefaultKey(Section, "SpeedLimit", "500", "Travel speed in m/s. Remote is capped by the autopilot.");
+    DefaultKey(Section, "CollisionAvoidance", "true", "Remote autopilot only. Guard drift correction uses direct thrust.");
+    DefaultKey(Section, "GuardReturnDistance", "100", "Return beyond this distance or the order radius, whichever is larger (meters).");
+    DefaultKey(Section, "ProjectileSpeed", "0", "0 for hitscan, otherwise projectile m/s assuming inherited ship velocity.");
+    DefaultKey(Section, "AllowedSender", "0", "0 accepts any sender. Otherwise enter the sender PB's IGC address.");
+    DefaultKey(Section, "IGCTag", "IMCCombatAI", "Match the sender's IGC tag.");
+    DefaultKey(Section, "BeaconStatus", "false", "Report the current task on a same-grid beacon.");
+    DefaultKey(Section, "BeaconName", "", "Exact name. Blank selects the only same-grid beacon.");
+    DefaultKey(Section, "BeaconPrefix", "", "Optional HUD prefix, e.g. Ship 1.");
+    DefaultKey(Section, "Address", "0", "Read-only. Copy this PB's generated IGC address into the sender's Aliases.");
+    if (string.IsNullOrEmpty(settings.GetSectionComment(CallbackSection)))
+    {
+        if (!settings.ContainsSection(CallbackSection)) settings.AddSection(CallbackSection);
+        settings.SetSectionComment(CallbackSection, "Optional exact same-grid timer names. Blank disables. Trigger once on state entry.");
+    }
     LoadCallbacks();
-    string flightMode = settings.Get(Section, "FlightMode").ToString("Remote");
+    DefaultKey(CallbackSection, "CommandChanged", "", "Trigger when a navigation order changes or is cancelled.");
+    string flightMode = settings.Get(Section, "FlightMode").ToString("Override");
     direct = flightMode.Equals("Override", StringComparison.OrdinalIgnoreCase);
     if (!direct && !flightMode.Equals("Remote", StringComparison.OrdinalIgnoreCase))
     {
@@ -407,7 +425,7 @@ void Reload()
         return;
     }
     collision = settings.Get(Section, "CollisionAvoidance").ToBoolean(true);
-    beaconStatus = settings.Get(Section, "BeaconStatus").ToBoolean(true);
+    beaconStatus = settings.Get(Section, "BeaconStatus").ToBoolean(false);
     allowedSender = settings.Get(Section, "AllowedSender").ToInt64(0);
     tag = settings.Get(Section, "IGCTag").ToString("IMCCombatAI");
     if (string.IsNullOrWhiteSpace(tag)) tag = "IMCCombatAI";
@@ -422,7 +440,6 @@ void Reload()
     settings.Set(Section, "BeaconName", beaconName);
     settings.Set(Section, "BeaconPrefix", beaconPrefix);
     settings.Set(Section, "Address", IGC.Me);
-    settings.SetComment(Section, "Address", "Read-only. Generated from this programmable block's IGC address.");
     LoadAutoFire();
     LoadWeapons();
     Me.CustomData = settings.ToString();
@@ -461,6 +478,12 @@ void Reload()
     Release();
     configured = true;
     EnterMode(!guarding ? Mode.Idle : aimHome == Vector3D.Zero ? Mode.Transit : Mode.Guard);
+}
+
+void DefaultKey(string section, string key, string value, string comment)
+{
+    if (!settings.ContainsKey(section, key)) settings.Set(section, key, value);
+    if (string.IsNullOrEmpty(settings.GetComment(section, key))) settings.SetComment(section, key, comment);
 }
 
 void LoadCallbacks()
@@ -619,11 +642,11 @@ void LoadAutoFire()
     if (!iniSections.Exists(name => name.StartsWith(AutoFirePrefix, StringComparison.OrdinalIgnoreCase)))
     {
         string template = AutoFirePrefix + "1";
-        settings.Set(template, "WeaponGroup", "");
-        settings.Set(template, "FireWhileAimAuto", false);
-        settings.Set(template, "PeriodSeconds", 15);
-        settings.Set(template, "MinRange", 1000);
-        settings.Set(template, "MaxRange", 0);
+        DefaultKey(template, "WeaponGroup", "", "Optional WeaponCore terminal group. Blank disables. Copy this section with a new number for more groups.");
+        DefaultKey(template, "FireWhileAimAuto", "false", "Allow guard mode to fire this group at a confirmed hostile focus.");
+        DefaultKey(template, "PeriodSeconds", "15", "Minimum seconds between salvos.");
+        DefaultKey(template, "MinRange", "1000", "Minimum firing distance in meters.");
+        DefaultKey(template, "MaxRange", "0", "Maximum distance in meters. 0 uses the weapon's range.");
         iniSections.Add(template);
     }
 

@@ -31,10 +31,12 @@ Turret voting runs only during acquisition, up to 16 weapon parts per pass. With
 
 ## PB CustomData
 
+The PB generates commented defaults with blank timer and weapon assignments.
+
 ```ini
 [IMCCombatAI]
 ; Remote uses vanilla autopilot; Override uses thrust/gyros in space, no obstacle avoidance.
-FlightMode=Remote
+FlightMode=Override
 ; Start returning beyond this distance in meters or the order radius, whichever is larger.
 GuardReturnDistance=100
 ; 0 for hitscan, otherwise inherited-velocity projectile speed in m/s.
@@ -48,7 +50,7 @@ IGCTag=IMCCombatAI
 ; 0 accepts any sender; otherwise exact IGC address.
 AllowedSender=0
 ; Enable beacon task reporting; blank name selects sole same-grid beacon.
-BeaconStatus=true
+BeaconStatus=false
 BeaconName=
 ; Optional prefix for beacon HUD status, followed by a space.
 BeaconPrefix=
