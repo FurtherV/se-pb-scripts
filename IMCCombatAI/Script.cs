@@ -1,9 +1,12 @@
-const string Version = "1.1.0";
+const string Version = "1.5.1";
 
 // IMCCombatAI
+// aim sethome|clearhome  Save or remove the idle heading for aim auto.
+// aim auto  Track focus and resume on startup or reload until stopped or ordered to navigate.
+// aim on|off  Track WeaponCore focus independently of navigation.
 // stop    Cancel the current order and enable dampeners.
 // IGC     Send the string "stop" on the configured tag to stop remotely.
-// reload  Reload CustomData and rediscover blocks while idle.
+// reload  Cancel the task, refresh blocks and settings, and clear same-grid gyro overrides.
 // status  Report the current task.
 // weapons on|off  Enable or disable all local weapons (also via IGC).
 
@@ -12,7 +15,7 @@ const string Callback = "igc";
 const string AutoFirePrefix = "IMCCombatAI.AutoFire.";
 const string CallbackSection = "IMCCombatAI.Callbacks";
 const int MessageBudget = 32;
-enum Mode { Idle, Transit, Braking, Holding, Combat, Fault }
+enum Mode { Idle, Transit, Braking, Holding, Combat, Fault, Aim }
 
 readonly MyIni settings = new MyIni();
 readonly List<IMyRemoteControl> remotes = new List<IMyRemoteControl>();
@@ -31,7 +34,7 @@ IMyBeacon beacon;
 IMyBroadcastListener listener;
 Mode mode;
 bool modeEntered, initialized;
-readonly string[] callbackNames = { "Idle", "Transit", "Braking", "Holding", "Combat", "Fault", "CommandChanged" };
+readonly string[] callbackNames = { "Idle", "Transit", "Braking", "Holding", "Combat", "Fault", "Aim", "CommandChanged" };
 readonly Dictionary<string, IMyTimerBlock> callbackTimers = new Dictionary<string, IMyTimerBlock>();
 string callbackStatus = "";
 bool direct, collision, beaconStatus, engage, hasOrder, configured, discardOrders;
@@ -71,6 +74,7 @@ class AutoFireWeapon
 class AutoFireGroup
 {
     public string Name;
+    public bool FireWhileAimAuto;
     public double Period, MinRange, MaxRange, NextDue, Deadline;
     public long TargetId;
     public readonly List<AutoFireWeapon> Weapons = new List<AutoFireWeapon>();
@@ -104,6 +108,38 @@ public void Main(string argument, UpdateType source)
     {
         switch (argument.Trim().ToLowerInvariant())
         {
+            case "aim sethome":
+            case "aim clearhome":
+                localCommand = true;
+                SaveAimHome(argument.Trim().Equals("aim sethome", StringComparison.OrdinalIgnoreCase));
+                break;
+            case "aim auto":
+            case "aim on":
+                localCommand = true;
+                if (!configured) break;
+                bool automatic = argument.Trim().Equals("aim auto", StringComparison.OrdinalIgnoreCase);
+                SetAimStartup(automatic);
+                if (!automatic && firing) CancelAutoFire();
+                if (mode != Mode.Aim)
+                {
+                    bool cancelled = hasOrder;
+                    if (cancelled) Release();
+                    hasOrder = false;
+                    SetAI(false);
+                    if (Local(remote)) remote.SetAutoPilotEnabled(false);
+                    EnterMode(Mode.Aim);
+                    if (cancelled) TriggerCallback("CommandChanged");
+                }
+                break;
+            case "aim off":
+                localCommand = true;
+                SetAimStartup(false);
+                if (mode == Mode.Aim)
+                {
+                    ReleaseAim();
+                    EnterMode(Mode.Idle);
+                }
+                break;
             case "stop":
                 localCommand = true;
                 Stop();
@@ -115,9 +151,10 @@ public void Main(string argument, UpdateType source)
                 break;
             case "reload":
                 localCommand = true;
-                if (firstRun) break;
-                if (mode == Mode.Idle || mode == Mode.Holding || mode == Mode.Fault) Reload();
-                else Echo("Stop before reloading.");
+                bool cancelledOrder = hasOrder;
+                discardOrders = true;
+                if (!firstRun) Reload();
+                if (cancelledOrder) TriggerCallback("CommandChanged");
                 break;
         }
     }
@@ -187,6 +224,7 @@ public void Main(string argument, UpdateType source)
 
     if (received)
     {
+        SetAimStartup(false);
         bool changed = !hasOrder || target != nextTarget || radius != nextRadius ||
             engage != nextEngage || approachOffset != nextApproach;
         target = nextTarget;
@@ -202,9 +240,12 @@ public void Main(string argument, UpdateType source)
         Fail("Combat blocks unavailable");
     if (autoFireRetry && (source & UpdateType.Update100) != 0) LoadAutoFire();
     if (weaponRetry && (source & UpdateType.Update100) != 0) LoadWeapons();
-    if (mode == Mode.Combat && weaponsEnabled != false) UpdateAutoFire();
+    if (mode == Mode.Combat && weaponsEnabled != false) UpdateAutoFire(new MyDetectedEntityInfo());
 
-    Runtime.UpdateFrequency = mode == Mode.Transit || mode == Mode.Braking
+    if (mode == Mode.Aim) UpdateAim();
+    Runtime.UpdateFrequency = mode == Mode.Aim
+        ? (aimId != 0 || returningHome ? UpdateFrequency.Update1 : UpdateFrequency.Update10)
+        : mode == Mode.Transit || mode == Mode.Braking
         ? UpdateFrequency.Update10 : mode == Mode.Combat
             ? (firing ? UpdateFrequency.Update10 : UpdateFrequency.Update100) : UpdateFrequency.None;
     if (autoFireRetry || weaponRetry) Runtime.UpdateFrequency |= UpdateFrequency.Update100;
@@ -214,8 +255,83 @@ public void Main(string argument, UpdateType source)
     Report(firstRun || localCommand || previous != mode || previousEngage != engage);
 }
 
+Vector3D ParseAimHome(string value)
+{
+    if (value.Length == 0) return Vector3D.Zero;
+    string[] parts = value.Split(' ');
+    if (parts.Length == 2)
+    {
+        double azimuth, elevation;
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        var style = System.Globalization.NumberStyles.Float;
+        if (!double.TryParse(parts[0], style, culture, out azimuth) ||
+            !double.TryParse(parts[1], style, culture, out elevation) ||
+            !Finite(azimuth) || !Finite(elevation) || Math.Abs(azimuth) > 180 || Math.Abs(elevation) > 90)
+            return Vector3D.Zero;
+        azimuth *= Math.PI / 180;
+        elevation *= Math.PI / 180;
+        double horizontal = Math.Cos(elevation);
+        return new Vector3D(horizontal * Math.Sin(azimuth), Math.Sin(elevation), -horizontal * Math.Cos(azimuth));
+    }
+
+    // Existing installations stored a world-space forward vector.
+    Vector3D forward;
+    if (!Vector3D.TryParse(value, out forward) || !Finite(forward.LengthSquared()) ||
+        forward.LengthSquared() < 1e-8) return Vector3D.Zero;
+    return Vector3D.Normalize(forward);
+}
+
+void SaveAimHome(bool save)
+{
+    if (save && (!configured || !Ready(remote)))
+    {
+        Echo("Need a working remote to save aim home");
+        return;
+    }
+    var current = new MyIni();
+    MyIniParseResult result;
+    if (!current.TryParse(Me.CustomData, out result))
+    {
+        Echo("Invalid CustomData: could not save AimHome");
+        return;
+    }
+    Vector3D heading = save ? remote.WorldMatrix.Forward : Vector3D.Zero;
+    string value = save ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
+        "{0:0.###} {1:0.###}", Math.Atan2(heading.X, -heading.Z) * 180 / Math.PI,
+        Math.Asin(Math.Max(-1, Math.Min(1, heading.Y))) * 180 / Math.PI) : "";
+    current.Set(Section, "AimHome", value);
+    Me.CustomData = current.ToString();
+    if (returningHome) ReleaseAim();
+    aimHome = ParseAimHome(value);
+    Echo(save ? "Aim home saved" : "Aim home cleared");
+}
+
+void SetAimStartup(bool enabled)
+{
+    // Preserve edits made since the last reload without applying other settings.
+    string data = Me.CustomData;
+    if (data == savedConfig && aimOnStartup == enabled) return;
+    var current = new MyIni();
+    MyIniParseResult result;
+    if (!current.TryParse(data, out result))
+    {
+        if (!enabled) aimOnStartup = false;
+        Echo("Invalid CustomData: could not save AimOnStartup");
+        return;
+    }
+    if (current.Get(Section, "AimOnStartup").ToBoolean(false) != enabled)
+    {
+        current.Set(Section, "AimOnStartup", enabled);
+        data = current.ToString();
+        Me.CustomData = data;
+    }
+    savedConfig = data;
+    aimOnStartup = enabled;
+}
+
 void Stop()
 {
+    SetAimStartup(false);
     // Discard queued navigation orders so they cannot immediately restart flight.
     bool changed = hasOrder;
     discardOrders = true;
@@ -248,6 +364,12 @@ void Reload()
     configured = false;
     hasOrder = false;
     fault = "";
+    gyros.Clear();
+    GridTerminalSystem.GetBlocksOfType(gyros, Local);
+    // Clear stale overrides on startup and reload even if configuration fails.
+    foreach (var gyro in gyros)
+        if (Local(gyro) && gyro.GyroOverride) gyro.GyroOverride = false;
+
     MyIniParseResult result;
     if (!settings.TryParse(Me.CustomData, out result))
     {
@@ -262,6 +384,19 @@ void Reload()
         Fail("Invalid FlightMode");
         return;
     }
+    aimOnStartup = settings.Get(Section, "AimOnStartup").ToBoolean(false);
+    settings.Set(Section, "AimOnStartup", aimOnStartup);
+    string heading = settings.Get(Section, "AimHome").ToString("").Trim();
+    settings.Set(Section, "AimHome", heading);
+    aimHome = ParseAimHome(heading);
+    if (heading.Length > 0 && aimHome == Vector3D.Zero) Echo("Invalid AimHome: fallback disabled");
+    projectileSpeed = settings.Get(Section, "ProjectileSpeed").ToDouble(0);
+    if (!Finite(projectileSpeed) || projectileSpeed < 0)
+    {
+        Fail("Invalid ProjectileSpeed");
+        return;
+    }
+    settings.Set(Section, "ProjectileSpeed", projectileSpeed);
     speed = settings.Get(Section, "SpeedLimit").ToSingle(500);
     if (!Finite(speed) || speed <= 0)
     {
@@ -287,17 +422,19 @@ void Reload()
     settings.SetComment(Section, "Address", "Read-only. Generated from this programmable block's IGC address.");
     LoadAutoFire();
     LoadWeapons();
-    Me.CustomData = settings.ToString();
+    savedConfig = settings.ToString();
+    Me.CustomData = savedConfig;
     if (listener != null && listener.Tag != tag) IGC.DisableBroadcastListener(listener);
     listener = IGC.RegisterBroadcastListener(tag);
     listener.SetMessageCallback(Callback);
 
-    remotes.Clear(); flights.Clear(); combats.Clear(); beacons.Clear(); gyros.Clear(); thrusters.Clear();
+    controllers.Clear();
+    GridTerminalSystem.GetBlocksOfType(controllers, Local);
+    remotes.Clear(); flights.Clear(); combats.Clear(); beacons.Clear(); thrusters.Clear();
     GridTerminalSystem.GetBlocksOfType(remotes, Local);
     GridTerminalSystem.GetBlocksOfType(flights, Local);
     GridTerminalSystem.GetBlocksOfType(combats, Local);
     GridTerminalSystem.GetBlocksOfType(beacons, b => Local(b) && (beaconName == "" || b.CustomName == beaconName));
-    GridTerminalSystem.GetBlocksOfType(gyros, Local);
     GridTerminalSystem.GetBlocksOfType(thrusters, Local);
     remote = remotes.Count == 1 ? remotes[0] : null;
     flight = flights.Count == 1 ? flights[0] : null;
@@ -305,9 +442,9 @@ void Reload()
     beacon = beacons.Count == 1 ? beacons[0] : null;
     lastHud = "";
     if (beaconStatus && Local(beacon)) beacon.Enabled = true;
-    if (!Local(remote) || !Local(flight) || !Local(combat))
+    if (!Local(remote) || flights.Count > 1 || combats.Count > 1)
     {
-        Fail("Need one remote, flight and combat block");
+        Fail("Need one remote and at most one AI pair");
         return;
     }
     for (int i = 0; i < axes.Length; i++) axes[i].Clear();
@@ -321,7 +458,7 @@ void Reload()
     }
     Release();
     configured = true;
-    EnterMode(Mode.Idle);
+    EnterMode(aimOnStartup ? Mode.Aim : Mode.Idle);
 }
 
 void LoadCallbacks()
@@ -385,8 +522,10 @@ void Release()
         remote.ClearWaypoints();
         remote.DampenersOverride = true;
     }
-    foreach (var gyro in gyros)
-        if (Local(gyro)) gyro.GyroOverride = false;
+    ReleaseAim();
+    if (mode == Mode.Transit && direct)
+        foreach (var gyro in gyros)
+            if (Local(gyro)) gyro.GyroOverride = false;
     foreach (var thrust in thrusters)
         if (Local(thrust)) thrust.ThrustOverridePercentage = 0;
     waypointSet = false;
@@ -461,6 +600,7 @@ void LoadAutoFire()
     {
         string template = AutoFirePrefix + "1";
         settings.Set(template, "WeaponGroup", "");
+        settings.Set(template, "FireWhileAimAuto", false);
         settings.Set(template, "PeriodSeconds", 15);
         settings.Set(template, "MinRange", 1000);
         settings.Set(template, "MaxRange", 0);
@@ -471,11 +611,15 @@ void LoadAutoFire()
     {
         var property = Me.GetProperty("WcPbAPI") as ITerminalProperty<IReadOnlyDictionary<string, Delegate>>;
         var api = property == null ? null : property.GetValue(Me);
+        wcFocus = api == null || !api.ContainsKey("GetAiFocus") ? null
+            : api["GetAiFocus"] as Func<long, int, MyDetectedEntityInfo>;
         bool waitingForWeapons = false;
         foreach (string section in iniSections)
         {
             if (!section.StartsWith(AutoFirePrefix, StringComparison.OrdinalIgnoreCase)) continue;
             string name = settings.Get(section, "WeaponGroup").ToString("").Trim();
+            bool fireWhileAimAuto = settings.Get(section, "FireWhileAimAuto").ToBoolean(false);
+            settings.Set(section, "FireWhileAimAuto", fireWhileAimAuto);
             if (name.Length == 0) continue;
             if (api == null)
             {
@@ -483,7 +627,7 @@ void LoadAutoFire()
                 autoFireRetry = true;
                 return;
             }
-            wcFocus = (Func<long, int, MyDetectedEntityInfo>)api["GetAiFocus"];
+            if (wcFocus == null) throw new Exception("Missing GetAiFocus");
             wcTarget = (Func<IMyTerminalBlock, int, MyDetectedEntityInfo>)api["GetWeaponTarget"];
             wcReady = (Func<IMyTerminalBlock, int, bool, bool, bool>)api["IsWeaponReadyToFire"];
             wcRange = (Func<IMyTerminalBlock, int, float>)api["GetMaxWeaponRange"];
@@ -495,6 +639,7 @@ void LoadAutoFire()
             var entry = new AutoFireGroup
             {
                 Name = name,
+                FireWhileAimAuto = fireWhileAimAuto,
                 Period = settings.Get(section, "PeriodSeconds").ToDouble(15),
                 MinRange = settings.Get(section, "MinRange").ToDouble(1000),
                 MaxRange = settings.Get(section, "MaxRange").ToDouble(0)
@@ -544,31 +689,37 @@ void LoadAutoFire()
     }
 }
 
-bool ValidFireTarget(AutoFireGroup group, AutoFireWeapon weapon, long focusId)
+bool ValidFireTarget(AutoFireGroup group, AutoFireWeapon weapon, MyDetectedEntityInfo focus)
 {
     if (!Ready(weapon.Block)) return false;
     foreach (int part in weapon.Parts)
     {
-        var actual = wcTarget(weapon.Block, part);
-        if (actual.IsEmpty() || actual.EntityId != focusId ||
-            actual.Relationship != MyRelationsBetweenPlayerAndBlock.Enemies) return false;
+        // Fixed guns can fire at grid focus without acquiring an independent target.
+        var actual = mode == Mode.Aim ? focus : wcTarget(weapon.Block, part);
+        if (mode == Mode.Combat && (actual.IsEmpty() || actual.EntityId != focus.EntityId ||
+            actual.Relationship != MyRelationsBetweenPlayerAndBlock.Enemies)) return false;
         double distance = Vector3D.Distance(weapon.Block.GetPosition(), actual.Position);
         double max = wcRange(weapon.Block, part);
         if (group.MaxRange > 0) max = Math.Min(max, group.MaxRange);
-        if (distance < group.MinRange || distance > max) return false;
+        if (!Finite(distance) || !Finite(max) || distance < group.MinRange || distance > max) return false;
     }
     return true;
 }
 
-void UpdateAutoFire()
+void UpdateAutoFire(MyDetectedEntityInfo focus)
 {
     if (autoFireGroups.Count == 0) return;
     try
     {
-        long enemy = combat.SearchEnemyComponent.FoundEnemyId ?? 0;
-        var focus = wcFocus(Me.CubeGrid.EntityId, 0);
+        bool aiming = mode == Mode.Aim;
+        long enemy = 0;
+        if (!aiming)
+        {
+            enemy = combat.SearchEnemyComponent.FoundEnemyId ?? 0;
+            focus = wcFocus(Me.CubeGrid.EntityId, 0);
+        }
         long focusId = focus.IsEmpty() ? 0 : focus.EntityId;
-        if (enemy == 0 || focusId == 0 || enemy != fireEnemyId || focusId != fireFocusId)
+        if (focusId == 0 || (!aiming && (enemy == 0 || enemy != fireEnemyId || focusId != fireFocusId)))
         {
             CancelAutoFire();
             fireEnemyId = enemy;
@@ -579,6 +730,7 @@ void UpdateAutoFire()
         firing = false;
         foreach (var group in autoFireGroups)
         {
+            if (aiming && !group.FireWhileAimAuto) continue;
             if (group.TargetId != 0)
             {
                 bool pending = false;
@@ -595,7 +747,7 @@ void UpdateAutoFire()
                     if (fired) weapon.Pending = false;
                     else
                     {
-                        if (invalid || !ValidFireTarget(group, weapon, focusId))
+                        if (invalid || !ValidFireTarget(group, weapon, focus))
                         {
                             invalid = true;
                             break;
@@ -611,7 +763,7 @@ void UpdateAutoFire()
             if (combatClock < group.NextDue) continue;
             foreach (var weapon in group.Weapons)
             {
-                if (!ValidFireTarget(group, weapon, focusId)) continue;
+                if (!ValidFireTarget(group, weapon, focus)) continue;
                 weapon.AmmoAfterBurst.Clear();
                 var burstProperty = weapon.Block.GetProperty("Burst Count") as ITerminalProperty<float>;
                 int burst = burstProperty == null ? 1 : Math.Max(1, (int)burstProperty.GetValue(weapon.Block));
@@ -692,6 +844,7 @@ void AcceptOrder()
         EnterMode(Mode.Fault);
         return;
     }
+    if (mode == Mode.Aim) ReleaseAim();
     if (!Ready(remote) || !Local(flight) || !Local(combat))
     {
         Fail("Control blocks unavailable");
@@ -792,6 +945,140 @@ void RemoteFlight(Vector3D direction)
     }
 }
 
+// Standalone focus tracking. Only claim free gyros and remember each claim.
+readonly List<IMyShipController> controllers = new List<IMyShipController>();
+readonly HashSet<IMyGyro> aimedGyros = new HashSet<IMyGyro>();
+bool aimOnStartup;
+string savedConfig;
+long aimId;
+Vector3D aimHome;
+bool returningHome;
+double projectileSpeed, lastPitch, lastYaw;
+
+void ReleaseAim()
+{
+    if (firing) CancelAutoFire();
+    aimId = 0;
+    returningHome = false;
+    lastPitch = lastYaw = 0;
+    foreach (var gyro in aimedGyros)
+        if (Local(gyro)) gyro.GyroOverride = false;
+    aimedGyros.Clear();
+}
+
+double AimRate(double error, double previous, double dt)
+{
+    double rate = dt > 0 && dt < .1 ? (error - previous) / dt : 0;
+    // Brake when the current closing rate would cross zero within 0.1 s.
+    if (error * rate < 0 && Math.Abs(rate) * .1 >= Math.Abs(error)) return 0;
+    return Math.Max(-3, Math.Min(3, 6 * error + .35 * rate));
+}
+
+void UpdateAim()
+{
+    if (!Ready(remote) || remote.IsAutoPilotEnabled)
+    {
+        Fail("Aim needs a working remote with autopilot off");
+        return;
+    }
+    MyDetectedEntityInfo focus = new MyDetectedEntityInfo();
+    try
+    {
+        if (wcFocus == null) LoadFocus();
+        if (wcFocus != null) focus = wcFocus(Me.CubeGrid.EntityId, 0);
+    }
+    catch
+    {
+        wcFocus = null;
+        focus = new MyDetectedEntityInfo();
+    }
+    Vector3D offset = focus.Position - remote.GetPosition();
+    double distance2 = offset.LengthSquared();
+    bool home = focus.IsEmpty() || focus.EntityId == 0 || !Finite(distance2) || distance2 < 1e-8;
+    long nextId = home ? 0 : focus.EntityId;
+    if (nextId != aimId || home != returningHome) ReleaseAim();
+    if (home)
+    {
+        if (!aimOnStartup || aimHome == Vector3D.Zero) return;
+        offset = aimHome;
+    }
+    else if (projectileSpeed > 0)
+    {
+        // Solve |offset + relativeVelocity * t| = projectileSpeed * t.
+        Vector3D velocity = (Vector3D)focus.Velocity - remote.GetShipVelocities().LinearVelocity;
+        double closing = -Vector3D.Dot(offset, velocity);
+        double discriminant = closing * closing + distance2 *
+            (projectileSpeed * projectileSpeed - velocity.LengthSquared());
+        double divisor = closing + Math.Sqrt(Math.Max(0, discriminant));
+        if (discriminant >= 0 && divisor > 1e-8) offset += velocity * (distance2 / divisor);
+    }
+    MatrixD basis = remote.WorldMatrix;
+    Vector3D local = Vector3D.TransformNormal(offset, MatrixD.Transpose(basis));
+    double lateral = Math.Sqrt(local.X * local.X + local.Y * local.Y);
+    double angle = Math.Atan2(lateral, -local.Z);
+    if (!Finite(angle) || !Finite(local.LengthSquared()) || local.LengthSquared() < 1e-8)
+    {
+        ReleaseAim();
+        return;
+    }
+    // Release within 0.25 degrees. Re-engage beyond 0.5 degrees to avoid chatter.
+    if (home && angle <= (returningHome ? .25 : .5) * Math.PI / 180)
+    {
+        if (returningHome) ReleaseAim();
+        return;
+    }
+    double pitch = lateral > 1e-8 ? angle * local.Y / lateral : 0;
+    double yaw = lateral > 1e-8 ? angle * local.X / lateral : angle;
+    double dt = returningHome || aimId != 0 ? Runtime.TimeSinceLastRun.TotalSeconds : 0;
+    double roll = 0;
+    foreach (var seat in controllers)
+        if (Local(seat) && seat.IsUnderControl)
+        {
+            roll = seat.RollIndicator * 3;
+            if (seat.IsMainCockpit) break;
+        }
+    Vector3D command = new Vector3D(-AimRate(pitch, lastPitch, dt), AimRate(yaw, lastYaw, dt), roll);
+    Vector3D world = Vector3D.TransformNormal(command, basis);
+    if (!Finite(world.LengthSquared())) { ReleaseAim(); return; }
+    lastPitch = pitch;
+    lastYaw = yaw;
+    aimId = nextId;
+    returningHome = home;
+    foreach (var gyro in gyros)
+    {
+        if (!Ready(gyro))
+        {
+            if (aimedGyros.Remove(gyro) && Local(gyro)) gyro.GyroOverride = false;
+            continue;
+        }
+        if (gyro.GyroOverride && !aimedGyros.Contains(gyro)) continue;
+        Vector3D input = Vector3D.TransformNormal(world, MatrixD.Transpose(gyro.WorldMatrix));
+        gyro.Pitch = (float)input.X;
+        gyro.Yaw = (float)input.Y;
+        gyro.Roll = (float)input.Z;
+        if (!gyro.GyroOverride) gyro.GyroOverride = true;
+        aimedGyros.Add(gyro);
+    }
+    if (aimedGyros.Count == 0)
+    {
+        Fail("No free working gyro");
+        return;
+    }
+
+    // Use the remote's angular error to the same lead solution used for steering.
+    if (aimOnStartup && !home && nextId > 0 && weaponsEnabled != false && angle <= .25 * Math.PI / 180)
+        UpdateAutoFire(focus);
+    else if (firing) CancelAutoFire();
+}
+
+void LoadFocus()
+{
+    var property = Me.GetProperty("WcPbAPI") as ITerminalProperty<IReadOnlyDictionary<string, Delegate>>;
+    var api = property == null ? null : property.GetValue(Me);
+    if (api != null && api.ContainsKey("GetAiFocus"))
+        wcFocus = api["GetAiFocus"] as Func<long, int, MyDetectedEntityInfo>;
+}
+
 void DirectFlight(Vector3D direction, double distance)
 {
     MatrixD world = remote.WorldMatrix;
@@ -869,7 +1156,9 @@ void ApplyAxis(int axis, double force)
 void Report(bool force)
 {
     string text = mode.ToString();
-    if (mode == Mode.Transit && Local(remote))
+    if (mode == Mode.Aim)
+        text = (aimOnStartup ? "Aim auto" : "Aim") + (returningHome ? " returning home" : aimId == 0 ? " waiting for focus" : " tracking " + aimId);
+    else if (mode == Mode.Transit && Local(remote))
         text = (engage ? "Approaching target" : "Positioning") + " (" +
             (Vector3D.Distance(remote.GetPosition(), target) / 1000).ToString("0.0") + " km)";
     else if (mode == Mode.Holding) text = "Holding position";
