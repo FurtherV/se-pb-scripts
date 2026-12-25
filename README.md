@@ -3,6 +3,7 @@
 Independent Space Engineers 1 programmable block scripts, maintained together for shared development conventions and reusable implementation knowledge.
 
 - [IMCAlarm](IMCAlarm/README.md) — WeaponCore hostile-target alarms.
+- [IMCAimbot](IMCAimbot/README.md) — pilot-controlled WeaponCore focus tracking.
 - [IMCCombatAI](IMCCombatAI/README.md) — drone navigation and combat control.
 - [IMCSender](IMCSender/README.md) — drone orders and fleet formations.
 - [IMCFlightControl](IMCFlightControl/README.md) — cruise, ascent and displacement recovery.
