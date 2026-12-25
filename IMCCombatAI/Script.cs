@@ -1,8 +1,8 @@
-const string Version = "1.5.1";
+const string Version = "1.6.0";
 
 // IMCCombatAI
 // aim sethome|clearhome  Save or remove the idle heading for aim auto.
-// aim auto  Track focus and resume on startup or reload until stopped or ordered to navigate.
+// aim auto  Select and track hostile grids and resume on startup or reload until stopped or ordered to navigate.
 // aim on|off  Track WeaponCore focus independently of navigation.
 // stop    Cancel the current order and enable dampeners.
 // IGC     Send the string "stop" on the configured tag to stop remotely.
@@ -118,6 +118,7 @@ public void Main(string argument, UpdateType source)
                 localCommand = true;
                 if (!configured) break;
                 bool automatic = argument.Trim().Equals("aim auto", StringComparison.OrdinalIgnoreCase);
+                ResetSelection();
                 SetAimStartup(automatic);
                 if (!automatic && firing) CancelAutoFire();
                 if (mode != Mode.Aim)
@@ -242,9 +243,9 @@ public void Main(string argument, UpdateType source)
     if (weaponRetry && (source & UpdateType.Update100) != 0) LoadWeapons();
     if (mode == Mode.Combat && weaponsEnabled != false) UpdateAutoFire(new MyDetectedEntityInfo());
 
-    if (mode == Mode.Aim) UpdateAim();
+    if (mode == Mode.Aim) UpdateAim((source & UpdateType.Update10) != 0);
     Runtime.UpdateFrequency = mode == Mode.Aim
-        ? (aimId != 0 || returningHome ? UpdateFrequency.Update1 : UpdateFrequency.Update10)
+        ? UpdateFrequency.Update10 | (aimId != 0 || returningHome ? UpdateFrequency.Update1 : UpdateFrequency.None)
         : mode == Mode.Transit || mode == Mode.Braking
         ? UpdateFrequency.Update10 : mode == Mode.Combat
             ? (firing ? UpdateFrequency.Update10 : UpdateFrequency.Update100) : UpdateFrequency.None;
@@ -488,6 +489,7 @@ void LoadCallbacks()
 void EnterMode(Mode next)
 {
     if (modeEntered && mode == next) return;
+    if (mode == Mode.Aim || next == Mode.Aim) ResetSelection();
     mode = next;
     modeEntered = true;
     TriggerCallback(next.ToString());
@@ -533,6 +535,8 @@ void Release()
 
 void LoadWeapons()
 {
+    turrets.Clear();
+    ResetSelection();
     weapons.Clear();
     weaponRetry = false;
     weaponStatus = "";
@@ -544,9 +548,24 @@ void LoadWeapons()
         var hasWeapon = api == null ? null : (Func<IMyTerminalBlock, bool>)api["HasCoreWeapon"];
         var getMap = api == null ? null : (Func<IMyTerminalBlock, IDictionary<string, int>, bool>)api["GetBlockWeaponMap"];
         var map = new Dictionary<string, int>();
+        var definitions = new HashSet<MyDefinitionId>();
+        if (api != null)
+        {
+            BindSelection(api);
+            if (api.ContainsKey("GetCoreTurrets"))
+                ((Action<ICollection<MyDefinitionId>>)api["GetCoreTurrets"])(definitions);
+        }
         GridTerminalSystem.GetBlocksOfType(weapons, block =>
         {
             if (!Local(block)) return false;
+            if (definitions.Contains(block.BlockDefinition))
+            {
+                map.Clear();
+                if (hasWeapon(block) && getMap(block, map) && map.Count > 0)
+                    turrets.Add(new AimTurret { Block = block, Parts = map.Values.ToArray() });
+                else weaponRetry = true;
+                return true;
+            }
             if (block is IMyUserControllableGun) return true;
             if (getMap == null) return false;
             map.Clear();
@@ -974,7 +993,132 @@ double AimRate(double error, double previous, double dt)
     return Math.Max(-3, Math.Min(3, 6 * error + .35 * rate));
 }
 
-void UpdateAim()
+// WeaponCore focus alone does not establish hostility. Validate against detailed contacts.
+class AimTurret
+{
+    public IMyTerminalBlock Block;
+    public int[] Parts;
+}
+
+readonly List<AimTurret> turrets = new List<AimTurret>();
+readonly Dictionary<MyDetectedEntityInfo, float> threats = new Dictionary<MyDetectedEntityInfo, float>();
+readonly HashSet<long> hostiles = new HashSet<long>();
+readonly Dictionary<long, int> votes = new Dictionary<long, int>();
+Action<IMyTerminalBlock, IDictionary<MyDetectedEntityInfo, float>> wcThreats;
+Func<IMyTerminalBlock, long, int, bool> wcSetFocus;
+long confirmedId, majorityId;
+double lastConfirmed;
+int turretIndex, partIndex, voters, mostVotes;
+bool selecting;
+
+void BindSelection(IReadOnlyDictionary<string, Delegate> api)
+{
+    wcThreats = api.ContainsKey("GetSortedThreats")
+        ? api["GetSortedThreats"] as Action<IMyTerminalBlock, IDictionary<MyDetectedEntityInfo, float>> : null;
+    wcSetFocus = api.ContainsKey("SetAiFocus")
+        ? api["SetAiFocus"] as Func<IMyTerminalBlock, long, int, bool> : null;
+    if (api.ContainsKey("GetWeaponTarget"))
+        wcTarget = api["GetWeaponTarget"] as Func<IMyTerminalBlock, int, MyDetectedEntityInfo>;
+}
+
+void ResetSelection()
+{
+    confirmedId = 0;
+    selecting = false;
+    turretIndex = partIndex = voters = mostVotes = 0;
+    majorityId = 0;
+    votes.Clear();
+}
+
+bool HostileGrid(MyDetectedEntityInfo contact)
+{
+    return contact.EntityId > 0 && !contact.IsEmpty() && contact.EntityId != Me.CubeGrid.EntityId &&
+        (contact.Type == MyDetectedEntityType.LargeGrid || contact.Type == MyDetectedEntityType.SmallGrid) &&
+        contact.Relationship == MyRelationsBetweenPlayerAndBlock.Enemies;
+}
+
+// Resume large batteries across scans. The first valid part casts the block's only vote.
+bool CountVotes()
+{
+    int budget = 16;
+    while (turretIndex < turrets.Count && budget-- > 0)
+    {
+        var turret = turrets[turretIndex];
+        if (Ready(turret.Block))
+        {
+            var target = wcTarget(turret.Block, turret.Parts[partIndex++]);
+            if (HostileGrid(target) && hostiles.Contains(target.EntityId))
+            {
+                voters++;
+                int count;
+                votes.TryGetValue(target.EntityId, out count);
+                votes[target.EntityId] = ++count;
+                if (count > mostVotes)
+                {
+                    majorityId = target.EntityId;
+                    mostVotes = count;
+                }
+            }
+            else if (partIndex < turret.Parts.Length) continue;
+        }
+        turretIndex++;
+        partIndex = 0;
+    }
+    return turretIndex >= turrets.Count;
+}
+
+MyDetectedEntityInfo AutoFocus(MyDetectedEntityInfo current, bool scan)
+{
+    var none = new MyDetectedEntityInfo();
+    long id = current.IsEmpty() ? 0 : current.EntityId;
+    if (!scan && !selecting)
+        return id != 0 && id == confirmedId ? current : none;
+    if (wcThreats == null) return none;
+
+    threats.Clear();
+    wcThreats(Me, threats);
+    hostiles.Clear();
+    float bestScore = 0;
+    long bestId = 0;
+    foreach (var pair in threats)
+    {
+        var contact = pair.Key;
+        if (!HostileGrid(contact)) continue;
+        hostiles.Add(contact.EntityId);
+        if (pair.Value > bestScore && Finite(pair.Value))
+        {
+            bestScore = pair.Value;
+            bestId = contact.EntityId;
+        }
+    }
+
+    if (hostiles.Contains(id))
+    {
+        ResetSelection();
+        confirmedId = id;
+        lastConfirmed = combatClock;
+        return current;
+    }
+    // Reserve the previous contact briefly on a sensor dropout, without firing.
+    if (confirmedId != 0 && (id == 0 || id == confirmedId) &&
+        combatClock - lastConfirmed < .5) return none;
+
+    confirmedId = 0;
+    if (wcSetFocus == null || hostiles.Count == 0) { ResetSelection(); return none; }
+    selecting = true;
+    if (wcTarget != null && !CountVotes()) return none;
+    long selected = mostVotes * 2 > voters && hostiles.Contains(majorityId) ? majorityId : bestId;
+    ResetSelection();
+    if (selected == 0 || !wcSetFocus(Me, selected, 0)) return none;
+    // Never steer or fire on a requested focus until WeaponCore confirms it.
+    var acquired = wcFocus(Me.CubeGrid.EntityId, 0);
+    if (acquired.IsEmpty() || acquired.EntityId != selected) return none;
+    confirmedId = selected;
+    lastConfirmed = combatClock;
+    return acquired;
+}
+
+void UpdateAim(bool scan)
 {
     if (!Ready(remote) || remote.IsAutoPilotEnabled)
     {
@@ -985,11 +1129,16 @@ void UpdateAim()
     try
     {
         if (wcFocus == null) LoadFocus();
-        if (wcFocus != null) focus = wcFocus(Me.CubeGrid.EntityId, 0);
+        if (wcFocus != null)
+        {
+            focus = wcFocus(Me.CubeGrid.EntityId, 0);
+            if (aimOnStartup) focus = AutoFocus(focus, scan);
+        }
     }
     catch
     {
         wcFocus = null;
+        ResetSelection();
         focus = new MyDetectedEntityInfo();
     }
     Vector3D offset = focus.Position - remote.GetPosition();
@@ -999,7 +1148,7 @@ void UpdateAim()
     if (nextId != aimId || home != returningHome) ReleaseAim();
     if (home)
     {
-        if (!aimOnStartup || aimHome == Vector3D.Zero) return;
+        if (!aimOnStartup || confirmedId != 0 || aimHome == Vector3D.Zero) return;
         offset = aimHome;
     }
     else if (projectileSpeed > 0)
@@ -1066,7 +1215,7 @@ void UpdateAim()
     }
 
     // Use the remote's angular error to the same lead solution used for steering.
-    if (aimOnStartup && !home && nextId > 0 && weaponsEnabled != false && angle <= .25 * Math.PI / 180)
+    if (aimOnStartup && !home && nextId == confirmedId && nextId > 0 && weaponsEnabled != false && angle <= .25 * Math.PI / 180)
         UpdateAutoFire(focus);
     else if (firing) CancelAutoFire();
 }
@@ -1075,6 +1224,7 @@ void LoadFocus()
 {
     var property = Me.GetProperty("WcPbAPI") as ITerminalProperty<IReadOnlyDictionary<string, Delegate>>;
     var api = property == null ? null : property.GetValue(Me);
+    if (api != null) BindSelection(api);
     if (api != null && api.ContainsKey("GetAiFocus"))
         wcFocus = api["GetAiFocus"] as Func<long, int, MyDetectedEntityInfo>;
 }

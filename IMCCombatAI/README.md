@@ -4,7 +4,7 @@ Receives drone orders from [IMCSender](../IMCSender/README.md), navigates and ha
 
 ## Commands
 
-- `aim auto` — cancel navigation, disable AI behavior and track the selected WeaponCore focus. Save `AimOnStartup=true` to resume after a reboot, recompile or `reload`.
+- `aim auto` — cancel navigation, disable AI behavior and automatically select and track hostile grids. Save `AimOnStartup=true` to resume after a reboot, recompile or `reload`.
 - `aim sethome` — save the remote’s current forward direction in PB CustomData. Existing three-component headings remain readable. During `aim auto`, the ship returns to this heading whenever focus is absent.
 - `aim clearhome` — remove the saved heading and cancel any return.
 - `aim on` — track focus for this session only, ignoring the saved heading. Clear automatic startup.
@@ -20,7 +20,13 @@ IGC accepts the stop and weapon strings above, and MyTuple<Vector3D, double, boo
 
 Align one same-grid remote with the fixed guns. Fit working gyros on a mobile grid and install WeaponCore. AI blocks and autofire groups are optional for aiming. On startup, after recompilation and on every `reload`, the script clears **all same-grid gyro overrides**, including those set by pilots or other scripts. Use `aim auto` for unattended operation. Any accepted navigation order, `aim off` or `stop` clears automatic startup, even if the ship is already at its destination. With `aim on`, select your own WeaponCore focus. Tracking and return use every tick. While waiting, the script checks every 10 ticks.
 
-If automatic aiming loses focus, it waits or returns home. The return leaves roll free, releases gyros within 0.25° and restarts beyond 0.5°. After initialization, aiming skips existing gyro overrides. Pilot translation and roll remain available. Use `FireWhileAimAuto=true` on a fixed weapon group to fire at the selected focus. Run `aim off` before disabling or recompiling the PB.
+In `aim auto`, the script checks WeaponCore contacts every 10 ticks and selects in this order:
+
+1. Keep the current focus if WeaponCore lists it as an enemy grid. A lost contact gets 0.5 seconds to return, with firing suspended.
+2. Use a strict majority of working same-grid WeaponCore turrets targeting valid enemy grids. Each turret votes once. Turrets without a valid target abstain.
+3. Otherwise choose the enemy grid with the highest positive WeaponCore threat score.
+
+Turret voting runs only during acquisition, up to 16 weapon parts per pass. With no candidate the ship waits or returns home. The return leaves roll free, releases gyros within 0.25° and restarts beyond 0.5°. After initialization, aiming skips existing gyro overrides. Pilot translation and roll remain available. Use `FireWhileAimAuto=true` on a fixed weapon group to fire at the selected focus. Run `aim off` before disabling or recompiling the PB.
 
 ## PB CustomData
 
@@ -65,7 +71,7 @@ CommandChanged=
 [IMCCombatAI.AutoFire.1]
 ; Optional WeaponCore group; blank disables. Add numbered sections for more groups.
 WeaponGroup=
-; Also fire in aim auto at the selected focus, including friendly grids.
+; Also fire in aim auto at a confirmed hostile grid.
 FireWhileAimAuto=false
 ; Salvo interval in seconds.
 PeriodSeconds=15
@@ -74,4 +80,4 @@ MinRange=1000
 MaxRange=0
 ```
 
-In vanilla combat, autofire requires a matching hostile weapon target and WeaponCore focus. In `aim auto`, opted-in groups can fire at any selected focus regardless of relationship as soon as the remote points within 0.25° of the predicted aim direction. No separate gun lock or settling delay is required. Range and readiness still apply to each gun. `aim on` and returning home never trigger autofire. Use `weapons off` to inhibit firing. See [research notes](WeaponCore-VLS-Notes.md).
+In vanilla combat, autofire requires a matching hostile weapon target and WeaponCore focus. In `aim auto`, opted-in groups can fire at the confirmed hostile focus as soon as the remote points within 0.25° of the predicted aim direction. No separate gun lock or settling delay is required. Range and readiness still apply to each gun. `aim on` and returning home never trigger autofire. Use `weapons off` to inhibit firing. See [research notes](WeaponCore-VLS-Notes.md).
